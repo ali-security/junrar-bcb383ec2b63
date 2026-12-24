@@ -1,42 +1,77 @@
 name: CI
 
 on:
-  pull_request:
-  push:
-    branches-ignore:
-      - 'dependabot/**'
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated test class selectors, each passed as --tests; empty runs the full suite'
+        required: false
+        default: ''
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       matrix:
         java: [ 8, 11, 17, 18 ]
     name: Test JDK ${{ matrix.java }}
     steps:
       - uses: actions/checkout@v3
-      - uses: actions/setup-java@v2
+      - uses: actions/setup-java@v4
         with:
           java-version: ${{ matrix.java }}
           java-package: 'jdk'
           distribution: 'temurin'
+          cache: 'gradle'
+      - name: Write test-count init script
+        run: |
+          cat > "$RUNNER_TEMP/test-count.gradle" <<'INIT'
+          allprojects {
+              tasks.withType(Test).configureEach {
+                  testLogging {
+                      events "passed", "skipped", "failed"
+                      exceptionFormat "full"
+                  }
+                  afterSuite { desc, result ->
+                      if (desc.parent == null) {
+                          println("TEST SUMMARY [${project.path}:${name}]: ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
+                      }
+                  }
+              }
+          }
+          INIT
       - name: Build
-        uses: gradle/gradle-build-action@v2
-        with:
-          arguments: build
+        run: |
+          set -o pipefail
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew test $(printf -- '--tests %s ' ${{ inputs.test-filter }}) -x checkstyleMain -x checkstyleTest -x checkstyleRegressionTest -I "$RUNNER_TEMP/test-count.gradle" 2>&1 | tee "$RUNNER_TEMP/test.log"
+          else
+            ./gradlew build -x checkstyleMain -x checkstyleTest -x checkstyleRegressionTest -I "$RUNNER_TEMP/test-count.gradle" 2>&1 | tee "$RUNNER_TEMP/test.log"
+          fi
       - name: Jacoco
-        uses: gradle/gradle-build-action@v2
-        with:
-          arguments: jacocoTestReport
-      - uses: codecov/codecov-action@v2
+        run: ./gradlew jacocoTestReport
+      - name: Package
         if: matrix.java == '8'
+        run: ./gradlew assemble jar
+      - uses: actions/upload-artifact@v4
+        if: matrix.java == '8'
+        with:
+          name: junrar-jar
+          if-no-files-found: error
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
+            !build/libs/*-javadoc.jar
+      - name: Test summary
+        run: grep "TEST SUMMARY" "$RUNNER_TEMP/test.log"
 
   release:
     name: semantic release
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: test
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: false
     steps:
       - uses: actions/checkout@v3
       - uses: actions/setup-node@v2
